@@ -1,0 +1,45 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --vms-canvas: #f4f3f8;
+    --vms-card: #ffffff;
+    --vms-border: #eae7f2;
+    --vms-ink: #1e1b39;
+    --vms-muted: #6e6a85;
+    --vms-accent: #7c6ee6;
+    --vms-accent-soft: #efecfd;
+  }
+
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: "Plus Jakarta Sans", "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    color: var(--vms-ink);
+    background:
+      radial-gradient(circle at 12% 10%, rgba(226, 220, 252, 0.72) 0%, transparent 44%),
+      radial-gradient(circle at 88% 12%, rgba(246, 232, 223, 0.65) 0%, transparent 42%),
+      radial-gradient(circle at 50% 90%, rgba(235, 231, 248, 0.5) 0%, transparent 50%),
+      #f4f3f8;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.font-mono-tabular {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.vms-card {
+  background-color: #ffffff;
+  border: 1px solid #eae7f2;
+  border-radius: 16px;
+  box-shadow: 0 2px 14px rgba(30, 27, 57, 0.03);
+}

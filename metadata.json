@@ -1,0 +1,6 @@
+{
+  "name": "VMS Gate",
+  "description": "Production Visitor Management System & Physical Access Control Dashboard with e-KTP OCR, RFID mapping, Pivot Analytics, and real-time overstay alerts.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -197,6 +197,8 @@ export interface RfidCardItem {
 
 export interface KtpOcrResponse {
   nik: string;
+  nikValid?: boolean;
+  isValidKtp?: boolean;
   fullName: string;
   birthPlaceDate: string;
   address: string;
@@ -204,6 +206,8 @@ export interface KtpOcrResponse {
   kelDesa: string;
   kecamatan: string;
   confidence: number;
+  warnings?: string[];
+  passUsed?: string;
   rawText: string;
   ktpImageKey: string;
 }

@@ -137,7 +137,7 @@ export function createApiRouter() {
     }
   });
 
-  // e-KTP OCR Extraction endpoint (Sharp + Tesseract.js + Object Storage)
+  // e-KTP OCR Extraction endpoint (Sharp + Gemini Vision + Object Storage)
   router.post('/ocr/ktp', upload.single('image'), async (req: Request, res: Response) => {
     const requestId = getReqId(req);
     try {
@@ -176,7 +176,12 @@ export function createApiRouter() {
       });
     } catch (err) {
       logger.error('OCR', 'Failed to process e-KTP OCR request', err, undefined, requestId);
-      res.status(500).json({ error: 'Failed to process e-KTP OCR image' });
+      const statusCode = (err as { statusCode?: number; status?: number })?.statusCode ??
+        (err as { status?: number })?.status ??
+        500;
+      const safeStatus = statusCode >= 400 && statusCode < 600 ? statusCode : 500;
+      const message = err instanceof Error ? err.message : 'Failed to process e-KTP OCR image';
+      res.status(safeStatus).json({ error: message, requestId });
     }
   });
 

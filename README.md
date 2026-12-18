@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Express-Node_22-10B981?style=for-the-badge&logo=express&logoColor=white" alt="Express" />
   <img src="https://img.shields.io/badge/Drizzle_ORM-SQLite_%7C_Postgres-C5F74F?style=for-the-badge&logo=drizzle&logoColor=111827" alt="Drizzle ORM" />
   <img src="https://img.shields.io/badge/Storage-RustFS_%2F_S3-F97316?style=for-the-badge&logo=amazons3&logoColor=white" alt="RustFS S3" />
-  <img src="https://img.shields.io/badge/OCR-Tesseract.js_+_Sharp-8B5CF6?style=for-the-badge" alt="Tesseract OCR" />
+  <img src="https://img.shields.io/badge/Vision_OCR-Gemini_%2B_Sharp-8B5CF6?style=for-the-badge" alt="Gemini Vision OCR" />
   <img src="https://img.shields.io/badge/Realtime-WebSocket_%2B_SSE-0EA5E9?style=for-the-badge" alt="WebSocket & SSE" />
 </p>
 
@@ -26,7 +26,7 @@
 ## ✨ Highlights
 
 - **Real-Time Access Operations:** Live WebSocket + SSE event streaming for turnstile scans, denied-entry alerts, badge checkouts, and automatic overstay detection.
-- **Indonesian e-KTP OCR & Webcam Capture:** Multi-step visitor registration with live camera capture, Sharp image preprocessing, and Tesseract.js (`ind+eng`) extraction for 16-digit NIK, full name, birth date, and address.
+- **Indonesian e-KTP Vision OCR & Webcam Capture:** Multi-step visitor registration with live camera capture, Sharp orientation/contrast normalization, and Gemini Vision (`@google/genai` Interactions API) structured JSON extraction for 16-digit NIK, full name, birth date, and address.
 - **Privacy & Security by Design:** 16-digit NIKs are encrypted at rest (`AES-256-GCM`), indexed via salted SHA-256 hashes, masked in UI responses (`317105******4002`), and automatically redacted from structured JSON server logs (`X-Request-Id` traced).
 - **Dual-Dialect Persistence & S3 Storage:** Switch seamlessly between zero-config local **SQLite** (`better-sqlite3`) and **PostgreSQL** (`pg`) via `DB_DIALECT`, paired with **RustFS** (`@aws-sdk/client-s3`) object storage for portraits and e-KTP scans.
 - **Server-Side Pivot Grid & CSV Export:** Multi-axis visit analytics grouped by floor, room/zone, company, host, purpose, verification method, and WIB daily/hourly time buckets.
@@ -53,7 +53,7 @@ Full visitor profile featuring live-verify portrait framing, masked NIK credenti
 ![Visitor Detail Page](docs/03-visitor-detail.png)
 
 ### 4. e-KTP Onboarding & Webcam Capture Modal
-3-step registration workflow supporting real browser camera capture, image upload, Tesseract.js e-KTP field extraction, RFID inventory binding, and per-zone access clearance assignment.
+3-step registration workflow supporting real browser camera capture, image upload, Gemini Vision structured e-KTP field extraction, RFID inventory binding, and per-zone access clearance assignment.
 
 ![Add Visitor Onboarding Modal](docs/08-add-visitor-modal.png)
 
@@ -103,7 +103,8 @@ vms-gate/
 │   │   └── api.ts                     # REST endpoints (/api/overview, /visitors, /ocr/ktp, /pivot, etc.)
 │   ├── services/
 │   │   ├── crypto.ts                  # AES-256-GCM NIK encryption, SHA-256 hashing & masking
-│   │   ├── ktpOcr.ts                  # Sharp preprocessing + Tesseract.js Indonesian e-KTP parser
+│   │   ├── gemini.ts                  # Shared server-side @google/genai client
+│   │   ├── ktpOcr.ts                  # Sharp normalization + Gemini Vision e-KTP extractor & NIK validator
 │   │   ├── logger.ts                  # Structured JSON logger with secret redaction & X-Request-Id
 │   │   ├── realtime.ts                # WebSocket (/ws) + SSE (/api/events) broadcaster
 │   │   └── scheduler.ts               # Periodic overstay scanner & alert emitter
@@ -151,7 +152,7 @@ flowchart LR
 
     subgraph Server["Backend (Node.js 22 + Express + tsx)"]
         API["REST API (/api/*) + X-Request-Id Tracing"]
-        OCR["Sharp + Tesseract.js e-KTP OCR"]
+        OCR["Sharp + Gemini Vision e-KTP OCR"]
         SEC["AES-256-GCM NIK Crypto & Redaction Logger"]
         WS_S["Realtime Hub (/ws & /api/events)"]
         CRON["Overstay Scheduler (30s interval)"]
@@ -175,7 +176,7 @@ flowchart LR
 
 ### Request & Data Flow
 1. **Unified Entrypoint (`server.ts`):** Express serves `/api/*`, attaches `X-Request-Id` tracing and structured JSON logging, mounts the WebSocket server on `/ws`, and serves Vite middlewares in development or prebuilt `dist/` assets in production.
-2. **e-KTP Onboarding Pipeline:** Uploaded or webcam-captured e-KTP images are normalized/sharpened via `sharp`, parsed by `tesseract.js` (`ind+eng` with `eng` fallback), stored in **RustFS** (or `./data/rustfs-bucket/` if `S3_ENDPOINT` is unset), and served securely via `/api/files/:key` with path-traversal confinement.
+2. **e-KTP Onboarding Pipeline:** Uploaded or webcam-captured e-KTP images are auto-oriented and contrast-normalized via `sharp`, extracted via **Gemini Vision (`@google/genai` Interactions API)** (`gemini-3.5-flash-lite` primary pass with automatic `gemini-4-hydrogen` escalation when needed) using strict JSON schema + Indonesian NIK semantic validation, stored in **RustFS** (or `./data/rustfs-bucket/` if `S3_ENDPOINT` is unset), and served securely via `/api/files/:key` with path-traversal confinement.
 3. **Access Control & Overstay Engine:** Physical reader scans (`POST /api/access/verify`) validate device health, active visit priority, zone clearance, facial enrollment, and WIB validity windows—logging every decision and pushing live alerts to connected dashboards.
 
 ---
@@ -189,7 +190,7 @@ flowchart LR
 | **Backend Runtime** | Node.js 22, Express 4, `tsx`, `multer`, `ws` (WebSockets) + Server-Sent Events (SSE) |
 | **Database & ORM** | Drizzle ORM with dual-driver support: `better-sqlite3` (default local DB) & `pg` (PostgreSQL) |
 | **Object Storage** | `@aws-sdk/client-s3` configured for RustFS / any S3-compatible endpoint |
-| **OCR & Imaging** | `tesseract.js` v7 (`ind+eng`) + `sharp` image preprocessing |
+| **OCR & Imaging** | `@google/genai` Vision (`gemini-3.5-flash-lite` + `gemini-4-hydrogen` fallback) + `sharp` image normalization |
 | **Security & Observability** | Node `crypto` (`AES-256-GCM` + `SHA-256`), structured JSON logger (`./data/vms-server.log`), automatic secret/NIK redaction |
 
 ---
@@ -215,6 +216,7 @@ cp .env.example .env
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PORT` | `3000` | HTTP & WebSocket server port |
+| `GEMINI_API_KEY` | *(required for OCR)* | Server-side API key for Gemini Vision e-KTP extraction |
 | `DB_DIALECT` | `sqlite` | Database driver (`sqlite` or `postgres`) |
 | `SQLITE_PATH` | `./data/vms.db` | SQLite database file path when `DB_DIALECT=sqlite` |
 | `DATABASE_URL` | — | PostgreSQL connection URI when `DB_DIALECT=postgres` |
@@ -261,6 +263,7 @@ Set the following environment variables in your container or cloud service (Clou
 ```bash
 NODE_ENV=production
 PORT=3000
+GEMINI_API_KEY=your-server-side-gemini-api-key
 DB_DIALECT=postgres
 DATABASE_URL=postgres://user:password@db-host:5432/vms_gate
 NIK_ENCRYPTION_KEY=replace-with-a-strong-32-byte-random-secret

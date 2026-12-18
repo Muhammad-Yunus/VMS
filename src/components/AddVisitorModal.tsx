@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Camera, Check, CheckCircle2, FileText, Loader2, Upload, UserCheck, X } from 'lucide-react';
+import { AlertTriangle, Camera, Check, CheckCircle2, FileText, Loader2, Upload, UserCheck, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { AccessZoneItem, RfidCardItem } from '../types';
 
@@ -34,6 +34,10 @@ export const AddVisitorModal: React.FC<AddVisitorModalProps> = ({
   const [ktpImageKey, setKtpImageKey] = useState<string>('');
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrConfidence, setOcrConfidence] = useState<number | null>(null);
+  const [ocrWarnings, setOcrWarnings] = useState<string[]>([]);
+  const [ocrRawText, setOcrRawText] = useState('');
+  const [ocrNotKtp, setOcrNotKtp] = useState(false);
+  const [showRawOcr, setShowRawOcr] = useState(false);
   const [nik, setNik] = useState('');
   const [fullName, setFullName] = useState('');
   const [birthPlaceDate, setBirthPlaceDate] = useState('');
@@ -85,6 +89,10 @@ export const AddVisitorModal: React.FC<AddVisitorModalProps> = ({
     setKtpImageKey('');
     setOcrLoading(false);
     setOcrConfidence(null);
+    setOcrWarnings([]);
+    setOcrRawText('');
+    setOcrNotKtp(false);
+    setShowRawOcr(false);
     setNik('');
     setFullName('');
     setBirthPlaceDate('');
@@ -224,6 +232,9 @@ export const AddVisitorModal: React.FC<AddVisitorModalProps> = ({
       const res = await api.ocrKtp(dataUrl);
       setKtpImageKey(res.ktpImageKey);
       setOcrConfidence(res.confidence);
+      setOcrWarnings(res.warnings || []);
+      setOcrRawText(res.rawText || '');
+      setOcrNotKtp(res.isValidKtp === false);
       if (res.nik) setNik(res.nik);
       if (res.fullName) setFullName(res.fullName);
       if (res.birthPlaceDate) setBirthPlaceDate(res.birthPlaceDate);
@@ -316,7 +327,7 @@ export const AddVisitorModal: React.FC<AddVisitorModalProps> = ({
               Register Visitor — e-KTP & RFID Onboarding
             </h2>
             <p className="text-[12px] text-[#6E6A85]">
-              3-step webcam capture, Tesseract e-KTP OCR, and zone clearance assignment
+              3-step webcam capture, Vision e-KTP OCR, and zone clearance assignment
             </p>
           </div>
           <button
@@ -417,7 +428,7 @@ export const AddVisitorModal: React.FC<AddVisitorModalProps> = ({
                       Scan Visitor e-KTP via Webcam or Upload Image
                     </p>
                     <p className="text-[12px] text-[#6E6A85] max-w-md">
-                      Tesseract OCR automatically extracts NIK, Nama, Tempat/Tgl Lahir, and Alamat, then stores the scan in RustFS.
+                      Vision OCR automatically extracts NIK, Nama, Tempat/Tgl Lahir, and Alamat, then stores the scan in RustFS.
                     </p>
                   </div>
                 )}
@@ -426,7 +437,7 @@ export const AddVisitorModal: React.FC<AddVisitorModalProps> = ({
                   <div className="absolute inset-0 bg-white/85 backdrop-blur-xs flex flex-col items-center justify-center gap-2">
                     <Loader2 className="w-7 h-7 text-[#7C6EE6] animate-spin" />
                     <span className="text-[13px] font-semibold text-[#1E1B39]">
-                      Running Sharp preprocessing & Indonesian e-KTP OCR...
+                      Running Sharp image normalization &amp; Vision e-KTP OCR...
                     </span>
                   </div>
                 )}
@@ -497,15 +508,62 @@ export const AddVisitorModal: React.FC<AddVisitorModalProps> = ({
           )}
 
           {/* STEP 2: Verify OCR Fields */}
-          {step === 2 && (
+          {step === 2 && (() => {
+            const cleanNik = nik.replace(/\D/g, '');
+            const prov = Number(cleanNik.slice(0, 2));
+            const ddRaw = Number(cleanNik.slice(6, 8));
+            const dd = ddRaw > 40 ? ddRaw - 40 : ddRaw;
+            const mm = Number(cleanNik.slice(8, 10));
+            const nikStructureOk =
+              cleanNik.length === 16 && prov >= 11 && prov <= 96 && dd >= 1 && dd <= 31 && mm >= 1 && mm <= 12;
+            const hasAlerts =
+              ocrNotKtp ||
+              ocrWarnings.length > 0 ||
+              (ocrConfidence !== null && ocrConfidence < 75) ||
+              (cleanNik.length > 0 && !nikStructureOk);
+
+            return (
             <div className="space-y-4">
               {ocrConfidence !== null && (
-                <div className="flex items-center justify-between rounded-xl bg-[#E8F8EE] border border-[#C6F0D6] px-4 py-2 text-[12.5px] text-[#15803D]">
-                  <span className="inline-flex items-center gap-1.5 font-semibold">
-                    <CheckCircle2 className="w-4 h-4" />
-                    OCR Extraction Complete — Verify fields before continuing
-                  </span>
-                  <span className="font-mono-tabular font-semibold">Confidence: {ocrConfidence}%</span>
+                <div
+                  className={`rounded-xl border px-4 py-2.5 text-[12.5px] space-y-1.5 ${
+                    hasAlerts
+                      ? 'bg-[#FEF3C7] border-[#FDE68A] text-[#92400E]'
+                      : 'bg-[#E8F8EE] border-[#C6F0D6] text-[#15803D]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-semibold">
+                      {hasAlerts ? <AlertTriangle className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                      {hasAlerts
+                        ? 'OCR Extraction Needs Verification — Check highlighted fields'
+                        : 'OCR Extraction Complete — Verify fields before continuing'}
+                    </span>
+                    <div className="flex items-center gap-2.5">
+                      <span className="font-mono-tabular font-semibold">Confidence: {ocrConfidence}%</span>
+                      {ocrRawText && (
+                        <button
+                          type="button"
+                          onClick={() => setShowRawOcr((v) => !v)}
+                          className="underline font-semibold cursor-pointer"
+                        >
+                          {showRawOcr ? 'Hide Raw' : 'Raw OCR'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {ocrWarnings.length > 0 && (
+                    <ul className="list-disc pl-5 text-[11.5px] space-y-0.5">
+                      {ocrWarnings.map((w, idx) => (
+                        <li key={idx}>{w}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {showRawOcr && ocrRawText && (
+                    <pre className="mt-1.5 max-h-28 overflow-auto rounded-lg bg-white/80 p-2 text-[11px] font-mono text-[#1E1B39] whitespace-pre-wrap">
+                      {ocrRawText}
+                    </pre>
+                  )}
                 </div>
               )}
 
@@ -520,8 +578,21 @@ export const AddVisitorModal: React.FC<AddVisitorModalProps> = ({
                     value={nik}
                     onChange={(e) => setNik(e.target.value.replace(/\D/g, ''))}
                     placeholder="16-digit NIK"
-                    className="w-full rounded-xl border border-[#EAE7F2] px-3 py-2 font-mono-tabular text-[13px] text-[#1E1B39] focus:outline-none focus:border-[#7C6EE6]"
+                    className={`w-full rounded-xl border px-3 py-2 font-mono-tabular text-[13px] text-[#1E1B39] focus:outline-none ${
+                      cleanNik.length > 0 && !nikStructureOk
+                        ? 'border-[#F59E0B] bg-[#FFFBEB]'
+                        : 'border-[#EAE7F2] focus:border-[#7C6EE6]'
+                    }`}
                   />
+                  {cleanNik.length > 0 && (
+                    <p className={`mt-1 text-[11px] font-medium ${nikStructureOk ? 'text-[#15803D]' : 'text-[#B45309]'}`}>
+                      {nikStructureOk
+                        ? 'Valid 16-digit Indonesian NIK format'
+                        : cleanNik.length < 16
+                          ? `${cleanNik.length}/16 digits entered`
+                          : 'NIK province/birth-date digits look unusual — please verify'}
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label className="block text-[11.5px] font-semibold text-[#6E6A85] mb-1">
@@ -616,7 +687,8 @@ export const AddVisitorModal: React.FC<AddVisitorModalProps> = ({
                 </button>
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {/* STEP 3: Capture Visitor Photo & Assign Access */}
           {step === 3 && (

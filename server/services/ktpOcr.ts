@@ -1,11 +1,26 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import sharp from 'sharp';
-import { createWorker } from 'tesseract.js';
 import { maskNik } from './crypto.ts';
+import { getGeminiClient } from './gemini.ts';
 import { logger } from './logger.ts';
 
 export interface KtpOcrResult {
+  nik: string;
+  nikValid: boolean;
+  isValidKtp: boolean;
+  fullName: string;
+  birthPlaceDate: string;
+  address: string;
+  rtRw: string;
+  kelDesa: string;
+  kecamatan: string;
+  confidence: number;
+  warnings: string[];
+  passUsed: string;
+  rawText: string;
+}
+
+interface GeminiKtpExtraction {
+  isValidKtp: boolean;
   nik: string;
   fullName: string;
   birthPlaceDate: string;
@@ -14,191 +29,333 @@ export interface KtpOcrResult {
   kelDesa: string;
   kecamatan: string;
   confidence: number;
+  qualityNotes: string[];
   rawText: string;
 }
 
-const TESSDATA_CACHE = path.resolve(process.cwd(), 'data', 'tessdata');
+const KTP_SCHEMA = {
+  type: 'object',
+  properties: {
+    isValidKtp: {
+      type: 'boolean',
+      description: 'True if the image depicts an Indonesian e-KTP (Kartu Tanda Penduduk) document.',
+    },
+    nik: {
+      type: 'string',
+      description: 'Exact 16-digit NIK digits only (no spaces or dashes). Empty string if unreadable.',
+    },
+    fullName: {
+      type: 'string',
+      description: 'Visitor full name (Nama) in uppercase exactly as printed on the e-KTP.',
+    },
+    birthPlaceDate: {
+      type: 'string',
+      description: 'Place and date of birth formatted cleanly as CITY, DD-MM-YYYY.',
+    },
+    address: {
+      type: 'string',
+      description: 'Full street address (Alamat), merging multi-line address lines cleanly.',
+    },
+    rtRw: {
+      type: 'string',
+      description: 'RT/RW formatted as 000/000.',
+    },
+    kelDesa: {
+      type: 'string',
+      description: 'Kelurahan or Desa name.',
+    },
+    kecamatan: {
+      type: 'string',
+      description: 'Kecamatan name without right-column city/date leakage.',
+    },
+    confidence: {
+      type: 'integer',
+      description: 'Extraction confidence score from 0 to 100 based on text clarity.',
+    },
+    qualityNotes: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Concise warnings if glare, blur, cropping, or rotation affects any field.',
+    },
+    rawText: {
+      type: 'string',
+      description: 'Verbatim readable text transcription from the e-KTP card.',
+    },
+  },
+  required: [
+    'isValidKtp',
+    'nik',
+    'fullName',
+    'birthPlaceDate',
+    'address',
+    'rtRw',
+    'kelDesa',
+    'kecamatan',
+    'confidence',
+    'qualityNotes',
+    'rawText',
+  ],
+} as const;
 
-function cleanOcrLine(val: string): string {
-  return val
-    .replace(/^[\s:.\-|]+/, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+const SYSTEM_INSTRUCTION = `You are a precision Indonesian e-KTP (Kartu Tanda Penduduk Elektronik) document OCR engine.
+Rules:
+1. Extract ONLY what is visually present in the image. Never invent or guess missing digits.
+2. Ignore background guilloche patterns, holograms, Garuda watermarks, and the right-side photo/signature/issue-date stamp when reading fields like Alamat, Kel/Desa, Kecamatan, or Kewarganegaraan.
+3. For NIK: extract the exact 16 digits (strip spaces). Cross-check DD-MM-YY encoded in NIK digits 7..12 (remember female birth days add +40 to DD) against Tempat/Tgl Lahir visually if both are clear.
+4. For RT/RW: normalize to XXX/XXX (e.g. "004/008").
+5. If the card is upside-down, rotated, tilted, or partially shadowed, still read it accurately and report any readability concern in qualityNotes.
+6. If the image is NOT an Indonesian e-KTP (e.g., blank photo, selfie, unrelated object), set isValidKtp=false, confidence=0, and explain in qualityNotes.`;
+
+export function isValidIndonesianNik(nik: string): boolean {
+  if (!/^\d{16}$/.test(nik)) return false;
+  const prov = Number(nik.slice(0, 2));
+  const ddRaw = Number(nik.slice(6, 8));
+  const dd = ddRaw > 40 ? ddRaw - 40 : ddRaw;
+  const mm = Number(nik.slice(8, 10));
+  if (prov < 11 || prov > 96) return false;
+  if (dd < 1 || dd > 31) return false;
+  if (mm < 1 || mm > 12) return false;
+  return true;
 }
 
-function fixNumericLookalikes(str: string): string {
-  return str
-    .replace(/[OoQq]/g, '0')
-    .replace(/[Il|!]/g, '1')
-    .replace(/[Zz]/g, '2')
-    .replace(/[Ss]/g, '5')
-    .replace(/[Gg]/g, '6')
-    .replace(/[Bb]/g, '8');
+function normalizeRtRw(val: string): string {
+  const match = (val || '').match(/(\d{1,3})\s*[/|.\-\s]\s*(\d{1,3})/);
+  if (!match) return (val || '').trim();
+  return `${match[1].padStart(3, '0')}/${match[2].padStart(3, '0')}`;
 }
 
-export function parseIndonesianKtpText(rawText: string): Omit<KtpOcrResult, 'confidence' | 'rawText'> {
-  const lines = rawText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
+function cleanField(val: string | undefined): string {
+  return (val || '').replace(/\s+/g, ' ').trim();
+}
 
-  let nik = '';
-  let fullName = '';
-  let birthPlaceDate = '';
-  let address = '';
-  let rtRw = '';
-  let kelDesa = '';
-  let kecamatan = '';
+async function prepareImageForVision(imageBuffer: Buffer): Promise<{
+  buffer: Buffer;
+  mimeType: 'image/jpeg';
+  srcWidth?: number;
+  srcHeight?: number;
+  srcFormat?: string;
+}> {
+  const meta = await sharp(imageBuffer).metadata();
+  const pipeline = sharp(imageBuffer)
+    .rotate() // Respect EXIF camera orientation
+    .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true });
 
-  // 1. Extract 16-digit NIK (strip "NIK" label before fixing numeric lookalikes so "I" isn't turned into "1")
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (/\bN[I1l]K\b/i.test(line)) {
-      const afterLabel = cleanOcrLine(line.replace(/^.*?\bN[I1l]K\b/i, ''));
-      let candidate = fixNumericLookalikes(afterLabel).replace(/\D/g, '');
-      if (candidate.length < 16 && lines[i + 1]) {
-        candidate += fixNumericLookalikes(lines[i + 1]).replace(/\D/g, '');
-      }
-      if (candidate.length >= 16) {
-        nik = candidate.slice(0, 16);
-        break;
-      }
-    }
-  }
-  if (!nik) {
-    const allDigits = fixNumericLookalikes(rawText).match(/\d{14,18}/);
-    if (allDigits) {
-      nik = allDigits[0].slice(0, 16);
-    }
-  }
-
-  // 2. Extract structured Indonesian e-KTP fields
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const upper = line.toUpperCase();
-
-    if (!fullName && /\bNAMA\b/.test(upper)) {
-      const after = cleanOcrLine(line.replace(/^.*?\bNAMA\b/i, ''));
-      if (after.length >= 2) {
-        fullName = after.replace(/[^A-Za-z\s.'-]/g, '').trim();
-      } else if (lines[i + 1]) {
-        fullName = cleanOcrLine(lines[i + 1]).replace(/[^A-Za-z\s.'-]/g, '').trim();
-      }
-    } else if (!birthPlaceDate && /(TEMPAT|TGL\s*LAHIR|LAHIR)/.test(upper)) {
-      const after = cleanOcrLine(line.replace(/^.*?(TEMPAT\/?TGL\s*LAHIR|LAHIR)/i, ''));
-      birthPlaceDate = after;
-    } else if (!address && /\bALAMAT\b/.test(upper)) {
-      const after = cleanOcrLine(line.replace(/^.*?\bALAMAT\b/i, ''));
-      address = after;
-    } else if (!rtRw && /\bRT\s*\/?\s*RW\b/.test(upper)) {
-      const after = cleanOcrLine(line.replace(/^.*?\bRT\s*\/?\s*RW\b/i, ''));
-      const fixed = fixNumericLookalikes(after).match(/\d{3}\s*\/?\s*\d{3}/);
-      rtRw = fixed ? fixed[0].replace(/\s+/g, '') : after;
-    } else if (!kelDesa && /(KEL\/?DESA|KELURAHAN|DESA)/.test(upper)) {
-      const after = cleanOcrLine(line.replace(/^.*?(KEL\/?DESA|KELURAHAN|DESA)/i, ''));
-      kelDesa = after;
-    } else if (!kecamatan && /\bKECAMATAN\b/.test(upper)) {
-      const after = cleanOcrLine(line.replace(/^.*?\bKECAMATAN\b/i, ''));
-      kecamatan = after;
-    }
-  }
+  // Gentle local contrast lift helps dark webcam shots without destroying color cues
+  const buffer = await pipeline
+    .normalize({ lower: 1, upper: 99 })
+    .sharpen({ sigma: 0.7 })
+    .jpeg({ quality: 90, mozjpeg: true })
+    .toBuffer();
 
   return {
-    nik,
-    fullName,
-    birthPlaceDate,
-    address,
-    rtRw,
-    kelDesa,
-    kecamatan,
+    buffer,
+    mimeType: 'image/jpeg',
+    srcWidth: meta.width,
+    srcHeight: meta.height,
+    srcFormat: meta.format,
   };
+}
+
+function isRetryableGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number; statusCode?: number })?.status ??
+    (err as { status?: number; statusCode?: number })?.statusCode;
+  if (status === 429 || (status !== undefined && status >= 500)) return true;
+  return /\b(429|500|502|503|504|ECONNRESET|ETIMEDOUT|fetch failed)\b/i.test(msg);
+}
+
+async function callGeminiKtpVision(
+  model: 'gemini-3.5-flash-lite' | 'gemini-4-hydrogen',
+  thinkingLevel: 'minimal' | 'low',
+  imageBase64: string,
+  mimeType: 'image/jpeg',
+  requestId?: string
+): Promise<GeminiKtpExtraction> {
+  const ai = getGeminiClient();
+  const maxAttempts = 3;
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const interaction = await ai.interactions.create({
+        model,
+        system_instruction: SYSTEM_INSTRUCTION,
+        input: [
+          {
+            type: 'image',
+            mime_type: mimeType,
+            data: imageBase64,
+          },
+          {
+            type: 'text',
+            text: 'Extract all Indonesian e-KTP fields from this image as structured JSON.',
+          },
+        ],
+        generation_config: {
+          thinking_level: thinkingLevel,
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: KTP_SCHEMA as unknown as Record<string, unknown>,
+        },
+        store: false,
+      });
+
+      const jsonText = interaction.output_text?.trim();
+      if (!jsonText) {
+        throw new Error(`Gemini Vision (${model}) returned an empty response for e-KTP extraction.`);
+      }
+
+      return JSON.parse(jsonText) as GeminiKtpExtraction;
+    } catch (err) {
+      lastError = err;
+      if (attempt < maxAttempts && isRetryableGeminiError(err)) {
+        const delayMs = 400 * Math.pow(2, attempt - 1);
+        logger.warn(
+          'OCR',
+          `Transient Gemini Vision (${model}) error on attempt ${attempt}; retrying in ${delayMs}ms`,
+          { error: err instanceof Error ? err.message : String(err) },
+          requestId
+        );
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('Failed to extract e-KTP via Gemini Vision');
+}
+
+function normalizeConfidence(raw: unknown): number {
+  const num = Number(raw) || 0;
+  const pct = num > 0 && num <= 1 ? Math.round(num * 100) : Math.round(num);
+  return Math.max(0, Math.min(100, pct));
 }
 
 export async function runKtpOcr(imageBuffer: Buffer, requestId?: string): Promise<KtpOcrResult> {
   const totalStart = Date.now();
-  if (!fs.existsSync(TESSDATA_CACHE)) {
-    fs.mkdirSync(TESSDATA_CACHE, { recursive: true });
-  }
-
   const prepStart = Date.now();
-  const metadata = await sharp(imageBuffer).metadata();
-  const preprocessed = await sharp(imageBuffer)
-    .rotate()
-    .resize({ width: 1280, withoutEnlargement: false })
-    .grayscale()
-    .normalize()
-    .linear(1.25, -18)
-    .sharpen({ sigma: 1.1 })
-    .png()
-    .toBuffer();
+  const prepared = await prepareImageForVision(imageBuffer);
+  const imageBase64 = prepared.buffer.toString('base64');
 
   logger.info(
     'OCR',
-    'Preprocessed e-KTP image',
+    'Prepared e-KTP image for Gemini Vision OCR',
     {
-      srcWidth: metadata.width,
-      srcHeight: metadata.height,
-      srcFormat: metadata.format,
+      srcWidth: prepared.srcWidth,
+      srcHeight: prepared.srcHeight,
+      srcFormat: prepared.srcFormat,
       inputBytes: imageBuffer.length,
-      preprocessedBytes: preprocessed.length,
+      preparedBytes: prepared.buffer.length,
       prepMs: Date.now() - prepStart,
     },
     requestId
   );
 
-  let rawText = '';
-  let confidence = 0;
-  let langUsed = 'ind+eng';
+  // Fast primary pass (~2-3s) using gemini-3.5-flash-lite
+  let engineUsed = 'gemini-3.5-flash-lite';
+  let extracted = await callGeminiKtpVision(
+    'gemini-3.5-flash-lite',
+    'minimal',
+    imageBase64,
+    prepared.mimeType,
+    requestId
+  );
 
-  let worker;
-  try {
-    try {
-      worker = await createWorker('ind+eng', 1, {
-        cachePath: TESSDATA_CACHE,
-        logger: () => {},
-      });
-    } catch (err) {
-      langUsed = 'eng';
-      logger.warn(
-        'OCR',
-        'Indonesian traineddata unavailable; falling back to eng',
-        { reason: err instanceof Error ? err.message : String(err) },
-        requestId
-      );
-      worker = await createWorker('eng', 1, {
-        cachePath: TESSDATA_CACHE,
-        logger: () => {},
-      });
-    }
+  let primaryNik = (extracted.nik || '').replace(/\D/g, '').slice(0, 16);
+  let primaryConf = normalizeConfidence(extracted.confidence);
 
-    const { data } = await worker.recognize(preprocessed);
-    rawText = data.text || '';
-    confidence = Math.round(data.confidence || 0);
-  } finally {
-    if (worker) {
-      await worker.terminate().catch(() => {});
+  // Escalate to gemini-4-hydrogen deep vision if card is an e-KTP but NIK is unreadable/invalid or confidence < 75%
+  if (extracted.isValidKtp && (!isValidIndonesianNik(primaryNik) || primaryConf < 75)) {
+    logger.info(
+      'OCR',
+      'Escalating low-confidence/incomplete scan to gemini-4-hydrogen',
+      { primaryConf, primaryNikValid: isValidIndonesianNik(primaryNik) },
+      requestId
+    );
+    const escalated = await callGeminiKtpVision(
+      'gemini-4-hydrogen',
+      'low',
+      imageBase64,
+      prepared.mimeType,
+      requestId
+    );
+    const escNik = (escalated.nik || '').replace(/\D/g, '').slice(0, 16);
+    const escConf = normalizeConfidence(escalated.confidence);
+    if (
+      (isValidIndonesianNik(escNik) && !isValidIndonesianNik(primaryNik)) ||
+      escConf >= primaryConf
+    ) {
+      extracted = escalated;
+      engineUsed = 'gemini-4-hydrogen';
     }
   }
 
-  const parsed = parseIndonesianKtpText(rawText);
+  const nik = (extracted.nik || '').replace(/\D/g, '').slice(0, 16);
+  const nikValid = isValidIndonesianNik(nik);
+  const fullName = cleanField(extracted.fullName).toUpperCase();
+  const birthPlaceDate = cleanField(extracted.birthPlaceDate).toUpperCase();
+  const address = cleanField(extracted.address).toUpperCase();
+  const rtRw = normalizeRtRw(extracted.rtRw);
+  const kelDesa = cleanField(extracted.kelDesa).toUpperCase();
+  const kecamatan = cleanField(extracted.kecamatan).toUpperCase();
+  const confidence = normalizeConfidence(extracted.confidence);
+
+  const warnings: string[] = [];
+  if (!extracted.isValidKtp) {
+    warnings.push('Image does not appear to be a valid Indonesian e-KTP card.');
+  }
+  if (!nik) {
+    warnings.push('16-digit NIK could not be read clearly. Please enter or verify manually.');
+  } else if (!nikValid) {
+    warnings.push('Extracted NIK failed Indonesian province/birth-date structure check — verify every digit.');
+  }
+  if (!fullName) {
+    warnings.push('Full name was not clearly readable — verify against the physical card.');
+  }
+  for (const note of extracted.qualityNotes || []) {
+    const cleanNote = cleanField(note);
+    if (cleanNote && !warnings.includes(cleanNote)) {
+      warnings.push(cleanNote);
+    }
+  }
+  if (confidence > 0 && confidence < 75 && !warnings.some((w) => w.toLowerCase().includes('confidence'))) {
+    warnings.push(`Moderate/low extraction confidence (${confidence}%) — double-check fields before saving.`);
+  }
+
   logger.info(
     'OCR',
-    'Completed e-KTP extraction',
+    'Completed Gemini Vision e-KTP extraction',
     {
-      langUsed,
+      engine: engineUsed,
+      isValidKtp: Boolean(extracted.isValidKtp),
       confidence,
-      nikDetected: Boolean(parsed.nik),
-      nikMasked: parsed.nik ? maskNik(parsed.nik) : '',
-      hasName: Boolean(parsed.fullName),
-      hasAddress: Boolean(parsed.address),
+      nikDetected: Boolean(nik),
+      nikValid,
+      nikMasked: nik ? maskNik(nik) : '',
+      hasName: Boolean(fullName),
+      hasAddress: Boolean(address),
+      warningCount: warnings.length,
       totalMs: Date.now() - totalStart,
     },
     requestId
   );
 
   return {
-    ...parsed,
+    nik,
+    nikValid,
+    isValidKtp: Boolean(extracted.isValidKtp),
+    fullName,
+    birthPlaceDate,
+    address,
+    rtRw,
+    kelDesa,
+    kecamatan,
     confidence,
-    rawText,
+    warnings,
+    passUsed: `${engineUsed}-vision`,
+    rawText: cleanField(extracted.rawText) || (extracted.rawText || ''),
   };
 }
